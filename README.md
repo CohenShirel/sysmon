@@ -1,21 +1,20 @@
 
 # sysmon
 
-A lightweight, multi-process Linux system monitor written in C.  
-The application collects system metrics from the Linux `/proc` filesystem and aggregates them into a periodic terminal report.
+A lightweight Linux system monitoring tool written in C, using a multi-process architecture and file-based communication.
 
-## Architecture
+The system collects memory metrics, CPU load averages, and process statistics from Linux `/proc` and displays them in a periodic terminal report.
 
-The system consists of four independent processes:
+## Components
 
 | Component | Description |
 |-----------|-------------|
-| `mem_sensor` | Collects RAM and swap metrics from `/proc/meminfo`. |
-| `cpu_sensor` | Reads 1, 5, and 15-minute load averages from `/proc/loadavg`. |
-| `proc_sensor` | Counts active processes by scanning numeric PID entries in `/proc`. |
-| `sysmond` | Reads sensor output files and displays a unified system status report. |
+| `mem_sensor` | Reads total, free, and available memory, along with swap statistics, from `/proc/meminfo`. |
+| `cpu_sensor` | Collects system load averages over 1, 5, and 15 minutes from `/proc/loadavg`. |
+| `proc_sensor` | Counts active processes by scanning numeric PID entries under `/proc`. |
+| `sysmond` | Reads the sensor data files and prints a consolidated system status report. |
 
-Each sensor writes its metrics to a separate file under `/tmp/sysmon/`. The central monitor reads these files every 5 seconds.
+Each sensor runs independently and updates its output file every 5 seconds.
 
 ## Project Structure
 
@@ -27,21 +26,21 @@ sysmon/
 │   ├── proc_sensor.c
 │   └── sysmond.c
 ├── Makefile
-├── README.md
-└── README.he.md
+├── .gitignore
+└── README.md
 ```
 
-Compiled executables are generated in `bin/`.
+The `bin/` directory is generated during compilation and excluded from Git.
 
 ## Build
 
-**Requirements:** Linux, GCC, GNU Make.
+Requirements: Linux, GCC, and GNU Make.
 
 ```bash
 make
 ```
 
-To remove compiled binaries:
+To remove compiled executables:
 
 ```bash
 make clean
@@ -55,7 +54,7 @@ Create the data directory:
 mkdir -p /tmp/sysmon
 ```
 
-Start the sensors:
+Start the sensors in the background:
 
 ```bash
 ./bin/mem_sensor &
@@ -69,20 +68,24 @@ Run the central monitor:
 ./bin/sysmond
 ```
 
-The monitor prints an updated report every 5 seconds.
+The monitor reads the following files and prints a report approximately every 5 seconds:
 
-Sensor data can also be inspected directly:
+- `/tmp/sysmon/mem.dat`
+- `/tmp/sysmon/cpu.dat`
+- `/tmp/sysmon/proc.dat`
+
+To inspect the collected data:
 
 ```bash
-cat /tmp/sysmon/mem.dat
-cat /tmp/sysmon/cpu.dat
-cat /tmp/sysmon/proc.dat
+cat /tmp/sysmon/*.dat
 ```
 
-## Implementation Details
+## Implementation
 
-- Independent processes with file-based data exchange.
-- Periodic metric collection using Linux procfs.
-- Temporary files and atomic `rename()` operations for publishing snapshots.
-- Error handling for file and directory operations.
-- Graceful shutdown on `SIGINT`.
+- Independent Linux processes with file-based data exchange.
+- System metrics collected through the `/proc` filesystem.
+- Temporary files and atomic `rename()` operations for publishing complete snapshots.
+- File I/O error handling and resource cleanup.
+- Signal handling for graceful termination with `SIGINT`.
+- Modular build configuration using GNU Make.
+

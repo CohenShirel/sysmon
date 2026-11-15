@@ -1,0 +1,17 @@
+# Build output
+/bin/
+*.o
+
+# Runtime files
+*.log
+*.dat
+*.tmp
+
+# Core dumps
+core
+core.*
+
+# Editor files
+.vscode/
+*.swp
+*~

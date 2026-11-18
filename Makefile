@@ -1,22 +1,32 @@
 
 CC = gcc
-CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -g
+
+CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -g -Iinc -pthread
+LDFLAGS = -pthread
 
 SRC_DIR = src
 BIN_DIR = bin
 
-TARGETS = mem_sensor cpu_sensor proc_sensor sysmond
-BINARIES = $(addprefix $(BIN_DIR)/, $(TARGETS))
+SOURCES = $(SRC_DIR)/sysmond.c \
+          $(SRC_DIR)/mem_sensor.c \
+          $(SRC_DIR)/cpu_sensor.c \
+          $(SRC_DIR)/proc_sensor.c \
+          $(SRC_DIR)/alert.c
+
+TARGET = $(BIN_DIR)/sysmond
 
 .PHONY: all clean
 
-all: $(BINARIES)
+all: $(TARGET)
 
 $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
 
-$(BIN_DIR)/%: $(SRC_DIR)/%.c | $(BIN_DIR)
-	$(CC) $(CFLAGS) $< -o $@
+$(TARGET): $(SOURCES) inc/sysmon.h | $(BIN_DIR)
+	$(CC) $(CFLAGS) $(SOURCES) -o $@ $(LDFLAGS)
 
 clean:
-	rm -f $(BINARIES)
+	rm -f $(BIN_DIR)/sysmond \
+	      $(BIN_DIR)/mem_sensor \
+	      $(BIN_DIR)/cpu_sensor \
+	      $(BIN_DIR)/proc_sensor

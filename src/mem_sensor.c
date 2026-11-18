@@ -1,141 +1,104 @@
+
 #define _POSIX_C_SOURCE 200809L
+
+#include <sysmon.h>
 
 #include <stdio.h>
 #include <string.h>
-#include <signal.h>
 #include <unistd.h>
 
 #define MEMINFO_PATH "/proc/meminfo"
-#define OUTPUT_PATH "/tmp/sysmon/mem.dat"
-#define TEMP_PATH "/tmp/sysmon/mem.dat.tmp"
 #define LINE_SIZE 256
-#define SAMPLE_INTERVAL 5
 
-static volatile sig_atomic_t running = 1;
+typedef struct {
+    long mem_total;
+    long mem_free;
+    long mem_avail;
+    long swap_total;
+    long swap_free;
+} MemorySample;
 
-static void handle_sigint(int signal_number)
-{
-    (void)signal_number;
-    running = 0;
-}
-
-static int update_memory_data(void)
+static int read_memory_metrics(MemorySample *sample)
 {
     FILE *input = fopen(MEMINFO_PATH, "r");
-    if (input == NULL) 
-    {
+    if (input == NULL) {
         perror("Failed to open meminfo");
         return -1;
     }
 
-    FILE *output = fopen(TEMP_PATH, "w");
-    if (output == NULL) 
-    {
-        perror("Failed to open output file");
-        fclose(input);
-        return -1;
-    }
-
     char line[LINE_SIZE];
-    int count = 0;
+    int fields_found = 0;
     int status = 0;
 
-    while (fgets(line, sizeof(line), input) != NULL) 
-    {
+    while (fgets(line, sizeof(line), input) != NULL) {
         char key[64];
-        unsigned long value;
+        long value;
 
-        if (sscanf(line, "%63[^:]: %lu", key, &value) != 2) 
-        {
+        if (sscanf(line, "%63[^:]: %ld", key, &value) != 2) {
             continue;
         }
 
-        if (strcmp(key, "MemTotal") == 0 ||
-            strcmp(key, "MemFree") == 0 ||
-            strcmp(key, "MemAvailable") == 0 ||
-            strcmp(key, "SwapTotal") == 0 ||
-            strcmp(key, "SwapFree") == 0) {
-
-            if (fprintf(output, "%s: %lu kB\n", key, value) < 0) 
-            {
-                perror("Failed to write memory metrics");
-                status = -1;
-                break;
-            }
-
-            count++;
+        if (strcmp(key, "MemTotal") == 0) {
+            sample->mem_total = value;
+            fields_found++;
+        } else if (strcmp(key, "MemFree") == 0) {
+            sample->mem_free = value;
+            fields_found++;
+        } else if (strcmp(key, "MemAvailable") == 0) {
+            sample->mem_avail = value;
+            fields_found++;
+        } else if (strcmp(key, "SwapTotal") == 0) {
+            sample->swap_total = value;
+            fields_found++;
+        } else if (strcmp(key, "SwapFree") == 0) {
+            sample->swap_free = value;
+            fields_found++;
         }
     }
 
-    if (ferror(input)) 
-    {
+    if (ferror(input)) {
         perror("Failed to read meminfo");
         status = -1;
     }
 
-    if (count != 5) 
-    {
-        fprintf(stderr, "Missing memory metrics\n");
-        status = -1;
-    }
-
-    if (fclose(input) == EOF) 
-    {
+    if (fclose(input) == EOF) {
         perror("Failed to close meminfo");
         status = -1;
     }
 
-    if (fclose(output) == EOF) 
-    {
-        perror("Failed to close output file");
+    if (fields_found != 5) {
+        fprintf(stderr, "Missing memory metrics\n");
         status = -1;
     }
 
-    if (status != 0) 
-    {
-        remove(TEMP_PATH);
-        return -1;
-    }
-
-    if (rename(TEMP_PATH, OUTPUT_PATH) != 0) 
-    {
-        perror("Failed to update memory file");
-        remove(TEMP_PATH);
-        return -1;
-    }
-
-    return 0;
+    return status;
 }
 
-int main(void)
+void *mem_sensor_thread(void *arg)
 {
-    struct sigaction sa = {0};
-    sa.sa_handler = handle_sigint;
-    sigemptyset(&sa.sa_mask);
+    SystemState *state = arg;
 
-    if (sigaction(SIGINT, &sa, NULL) == -1) 
-    {
-        perror("Failed to register signal handler");
-        return 1;
-    }
+    while (monitor_is_running(state)) {
+        MemorySample sample = {0};
+        int status = read_memory_metrics(&sample);
 
-    printf("Memory sensor started\n");
+        pthread_mutex_lock(&state->lock);
 
-    while (running) 
-    {
-        if (update_memory_data() != 0) 
-        {
-            return 1;
+        if (status == 0) {
+            state->mem_total = sample.mem_total;
+            state->mem_free = sample.mem_free;
+            state->mem_avail = sample.mem_avail;
+            state->swap_total = sample.swap_total;
+            state->swap_free = sample.swap_free;
         }
 
-        printf("Memory data updated\n");
+        state->memory_ready = (status == 0);
 
-        if (running) 
-        {
-            sleep(SAMPLE_INTERVAL);
-        }
+        pthread_mutex_unlock(&state->lock);
+
+        sleep(SENSOR_INTERVAL);
     }
 
-    printf("Memory sensor stopped\n");
-    return 0;
+    return NULL;
 }
+

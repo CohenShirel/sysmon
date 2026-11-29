@@ -1,217 +1,211 @@
-
 #define _POSIX_C_SOURCE 200809L
 
-#include <sysmon.h>
+#include <sysmon_ipc.h>
 
 #include <stdio.h>
-#include <string.h>
-#include <signal.h>
 #include <errno.h>
-#include <time.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 
-#define WORKER_COUNT 4
+static pid_t mem_pid = 0;
+static pid_t cpu_pid = 0;
+static pid_t proc_pid = 0;
 
-typedef struct {
-    long mem_total;
-    long mem_free;
-    long mem_avail;
-    long swap_total;
-    long swap_free;
+static int mem_fd = -1;
+static int cpu_fd = -1;
+static int proc_fd = -1;
 
-    double load1;
-    double load5;
-    double load15;
+static volatile sig_atomic_t stop = 0;
 
-    int total_procs;
-
-    bool memory_ready;
-    bool cpu_ready;
-    bool processes_ready;
-} ReportSnapshot;
-
-int monitor_is_running(SystemState *state)
+static void handle_stop(int sig)
 {
-    int running;
-
-    pthread_mutex_lock(&state->lock);
-    running = state->running;
-    pthread_mutex_unlock(&state->lock);
-
-    return running;
+    (void)sig;
+    stop = 1;
 }
 
-static void take_snapshot(SystemState *state,
-                          ReportSnapshot *snapshot)
+/* fork + execve. the child closes close_fd before exec (-1 = nothing to close) */
+static pid_t start_sensor(char *path, char *arg, int close_fd)
 {
-    pthread_mutex_lock(&state->lock);
+    pid_t pid = fork();
+    if (pid == -1) {
+        perror("fork");
+        return -1;
+    }
 
-    snapshot->mem_total = state->mem_total;
-    snapshot->mem_free = state->mem_free;
-    snapshot->mem_avail = state->mem_avail;
-    snapshot->swap_total = state->swap_total;
-    snapshot->swap_free = state->swap_free;
+    if (pid == 0) {
+        char *args[] = { path, arg, NULL };
+        char *env[] = { NULL };
 
-    snapshot->load1 = state->load1;
-    snapshot->load5 = state->load5;
-    snapshot->load15 = state->load15;
+        if (close_fd != -1) {
+            close(close_fd);
+        }
 
-    snapshot->total_procs = state->total_procs;
+        execve(path, args, env);
+        perror("execve");
+        _exit(1);
+    }
 
-    snapshot->memory_ready = state->memory_ready;
-    snapshot->cpu_ready = state->cpu_ready;
-    snapshot->processes_ready = state->processes_ready;
-
-    pthread_mutex_unlock(&state->lock);
+    return pid;
 }
 
-static void print_system_report(SystemState *state)
+/* read one struct from a sensor. on EOF the sensor is gone, so stop reading it */
+static void read_sensor(int *fd, void *data, size_t size, const char *name)
 {
-    ReportSnapshot snapshot = {0};
-    take_snapshot(state, &snapshot);
+    if (*fd == -1) {
+        return;
+    }
 
+    ssize_t n = read(*fd, data, size);
+
+    if (n == 0) {
+        if (!stop) {
+            fprintf(stderr, "%s closed its pipe\n", name);
+        }
+        close(*fd);
+        *fd = -1;
+    } else if (n == -1 && errno != EINTR) {
+        perror(name);
+    }
+}
+
+static void print_report(MemData *mem, CpuData *cpu, ProcData *procs)
+{
     printf("\033[2J\033[H");
-    printf("========== SYSTEM STATUS ==========\n");
+    printf("========== SYSTEM STATUS ==========\n\n");
 
-    printf("\nMemory:\n");
-
-    if (snapshot.memory_ready) {
-        printf("MemTotal: %ld kB\n", snapshot.mem_total);
-        printf("MemFree: %ld kB\n", snapshot.mem_free);
-        printf("MemAvailable: %ld kB\n", snapshot.mem_avail);
-        printf("SwapTotal: %ld kB\n", snapshot.swap_total);
-        printf("SwapFree: %ld kB\n", snapshot.swap_free);
+    printf("Memory (mem_sensor pid %d):\n", mem_pid);
+    if (mem_fd == -1) {
+        printf("  sensor stopped\n\n");
     } else {
-        printf("Memory data unavailable\n");
+        printf("  MemTotal:     %ld kB\n", mem->mem_total);
+        printf("  MemFree:      %ld kB\n", mem->mem_free);
+        printf("  MemAvailable: %ld kB\n", mem->mem_avail);
+        printf("  SwapTotal:    %ld kB\n", mem->swap_total);
+        printf("  SwapFree:     %ld kB\n\n", mem->swap_free);
     }
 
-    printf("\nCPU Load:\n");
-
-    if (snapshot.cpu_ready) {
-        printf("Load1: %.2f\n", snapshot.load1);
-        printf("Load5: %.2f\n", snapshot.load5);
-        printf("Load15: %.2f\n", snapshot.load15);
+    printf("CPU Load (cpu_sensor pid %d):\n", cpu_pid);
+    if (cpu_fd == -1) {
+        printf("  sensor stopped\n\n");
     } else {
-        printf("CPU data unavailable\n");
+        printf("  %.2f  %.2f  %.2f\n\n", cpu->load1, cpu->load5, cpu->load15);
     }
 
-    printf("\nProcesses:\n");
-
-    if (snapshot.processes_ready) {
-        printf("Processes: %d\n", snapshot.total_procs);
+    printf("Processes (proc_sensor pid %d):\n", proc_pid);
+    if (proc_fd == -1) {
+        printf("  sensor stopped\n");
     } else {
-        printf("Process data unavailable\n");
+        printf("  %d\n", procs->total_procs);
     }
 
-    printf("\n===================================\n");
+    printf("===================================\n");
     fflush(stdout);
+}
+
+static void cleanup(void)
+{
+    if (mem_pid > 0) kill(mem_pid, SIGTERM);
+    if (cpu_pid > 0) kill(cpu_pid, SIGTERM);
+    if (proc_pid > 0) kill(proc_pid, SIGTERM);
+
+    /* waitpid removes the zombies */
+    if (mem_pid > 0) waitpid(mem_pid, NULL, 0);
+    if (cpu_pid > 0) waitpid(cpu_pid, NULL, 0);
+    if (proc_pid > 0) waitpid(proc_pid, NULL, 0);
+
+    if (mem_fd != -1) close(mem_fd);
+    if (cpu_fd != -1) close(cpu_fd);
+    if (proc_fd != -1) close(proc_fd);
+
+    unlink(CPU_FIFO_PATH);
+    unlink(PROC_FIFO_PATH);
 }
 
 int main(void)
 {
-    SystemState state = {0};
-    state.running = true;
+    /* no SA_RESTART, so a blocking read() or open() returns on Ctrl+C */
+    struct sigaction sa = {0};
+    sa.sa_handler = handle_stop;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
-    int result = pthread_mutex_init(&state.lock, NULL);
-    if (result != 0) {
-        fprintf(stderr, "Mutex initialization failed: %s\n",
-                strerror(result));
+    /* mem_sensor: anonymous pipe, the child gets the write end in argv[1] */
+    int pipefd[2];
+    if (pipe(pipefd) == -1) {
+        perror("pipe");
         return 1;
     }
 
-    result = pthread_cond_init(&state.alert_cond, NULL);
-    if (result != 0) {
-        fprintf(stderr, "Condition initialization failed: %s\n",
-                strerror(result));
-        pthread_mutex_destroy(&state.lock);
+    char fd_text[16];
+    snprintf(fd_text, sizeof(fd_text), "%d", pipefd[1]);
+
+    mem_pid = start_sensor("./bin/mem_sensor", fd_text, pipefd[0]);
+    close(pipefd[1]);       /* only the child writes */
+    mem_fd = pipefd[0];
+    if (mem_pid == -1) {
+        cleanup();
         return 1;
     }
 
-    sigset_t stop_signals;
-    sigemptyset(&stop_signals);
-    sigaddset(&stop_signals, SIGINT);
-    sigaddset(&stop_signals, SIGTERM);
-
-    result = pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
-    if (result != 0) {
-        fprintf(stderr, "Cannot block signals: %s\n",
-                strerror(result));
-        pthread_cond_destroy(&state.alert_cond);
-        pthread_mutex_destroy(&state.lock);
+    /* cpu_sensor and proc_sensor: named pipes */
+    if (mkfifo(CPU_FIFO_PATH, 0666) == -1 && errno != EEXIST) {
+        perror("mkfifo cpu");
+        cleanup();
+        return 1;
+    }
+    if (mkfifo(PROC_FIFO_PATH, 0666) == -1 && errno != EEXIST) {
+        perror("mkfifo proc");
+        cleanup();
         return 1;
     }
 
-    pthread_t threads[WORKER_COUNT];
+    /* these children must not inherit the read end of the mem pipe */
+    cpu_pid = start_sensor("./bin/cpu_sensor", NULL, mem_fd);
+    proc_pid = start_sensor("./bin/proc_sensor", NULL, mem_fd);
+    if (cpu_pid == -1 || proc_pid == -1) {
+        cleanup();
+        return 1;
+    }
 
-    void *(*thread_functions[WORKER_COUNT])(void *) = {
-        mem_sensor_thread,
-        cpu_sensor_thread,
-        proc_sensor_thread,
-        alert_thread
-    };
+    /* open() on a FIFO blocks until the sensor opens the other side */
+    cpu_fd = open(CPU_FIFO_PATH, O_RDONLY);
+    if (cpu_fd == -1) {
+        if (!stop) perror("open cpu fifo");
+        cleanup();
+        return 1;
+    }
+    proc_fd = open(PROC_FIFO_PATH, O_RDONLY);
+    if (proc_fd == -1) {
+        if (!stop) perror("open proc fifo");
+        cleanup();
+        return 1;
+    }
 
-    int threads_created = 0;
-    int exit_status = 0;
+    MemData mem = {0};
+    CpuData cpu = {0};
+    ProcData procs = {0};
 
-    for (int i = 0; i < WORKER_COUNT; i++) {
-        result = pthread_create(&threads[i], NULL,
-                                thread_functions[i], &state);
+    /* every sensor writes once a second, so each read() waits about 1 second */
+    while (!stop) {
+        read_sensor(&mem_fd, &mem, sizeof(mem), "mem_sensor");
+        read_sensor(&cpu_fd, &cpu, sizeof(cpu), "cpu_sensor");
+        read_sensor(&proc_fd, &procs, sizeof(procs), "proc_sensor");
 
-        if (result != 0) {
-            fprintf(stderr, "Cannot create thread: %s\n",
-                    strerror(result));
-            exit_status = 1;
+        if (mem_fd == -1 && cpu_fd == -1 && proc_fd == -1) {
+            fprintf(stderr, "all sensors stopped\n");
             break;
         }
 
-        threads_created++;
-    }
-
-    if (threads_created == WORKER_COUNT) {
-        while (1) {
-            print_system_report(&state);
-
-            struct timespec wait_time = {
-                .tv_sec = REPORT_INTERVAL,
-                .tv_nsec = 0
-            };
-
-            int received_signal = sigtimedwait(
-                &stop_signals, NULL, &wait_time);
-
-            if (received_signal == SIGINT ||
-                received_signal == SIGTERM) {
-                break;
-            }
-
-            if (received_signal == -1 &&
-                errno != EAGAIN &&
-                errno != EINTR) {
-                perror("Failed while waiting for signal");
-                exit_status = 1;
-                break;
-            }
+        if (!stop) {
+            print_report(&mem, &cpu, &procs);
         }
     }
 
-    pthread_mutex_lock(&state.lock);
-    state.running = false;
-    pthread_cond_broadcast(&state.alert_cond);
-    pthread_mutex_unlock(&state.lock);
-
-    for (int i = 0; i < threads_created; i++) {
-        result = pthread_join(threads[i], NULL);
-
-        if (result != 0) {
-            fprintf(stderr, "Cannot join thread: %s\n",
-                    strerror(result));
-            exit_status = 1;
-        }
-    }
-
-    pthread_cond_destroy(&state.alert_cond);
-    pthread_mutex_destroy(&state.lock);
-
-    printf("\nSystem monitor stopped\n");
-
-    return exit_status;
+    cleanup();
+    printf("\nsysmond stopped\n");
+    return 0;
 }

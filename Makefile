@@ -1,32 +1,17 @@
-
 CC = gcc
+CFLAGS = -std=c11 -Wall -Wextra -Werror -g -Iinc
 
-CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -g -Iinc -pthread
-LDFLAGS = -pthread
+BINS = bin/sysmond bin/mem_sensor bin/cpu_sensor bin/proc_sensor
 
-SRC_DIR = src
-BIN_DIR = bin
+all: $(BINS)
 
-SOURCES = $(SRC_DIR)/sysmond.c \
-          $(SRC_DIR)/mem_sensor.c \
-          $(SRC_DIR)/cpu_sensor.c \
-          $(SRC_DIR)/proc_sensor.c \
-          $(SRC_DIR)/alert.c
+bin/%: src/%.c inc/sysmon_ipc.h | bin
+	$(CC) $(CFLAGS) $< -o $@
 
-TARGET = $(BIN_DIR)/sysmond
-
-.PHONY: all clean
-
-all: $(TARGET)
-
-$(BIN_DIR):
-	mkdir -p $(BIN_DIR)
-
-$(TARGET): $(SOURCES) inc/sysmon.h | $(BIN_DIR)
-	$(CC) $(CFLAGS) $(SOURCES) -o $@ $(LDFLAGS)
+bin:
+	mkdir -p bin
 
 clean:
-	rm -f $(BIN_DIR)/sysmond \
-	      $(BIN_DIR)/mem_sensor \
-	      $(BIN_DIR)/cpu_sensor \
-	      $(BIN_DIR)/proc_sensor
+	rm -f $(BINS)
+
+.PHONY: all clean

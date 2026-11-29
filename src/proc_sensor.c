@@ -1,20 +1,17 @@
-
-
 #define _POSIX_C_SOURCE 200809L
 
-#include <sysmon.h>
+#include <sysmon_ipc.h>
 
 #include <stdio.h>
 #include <ctype.h>
 #include <dirent.h>
-#include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 
-#define PROC_PATH "/proc"
-
-static int is_pid_name(const char *name)
+/* every process has a directory in /proc named by its PID */
+static int is_number(const char *name)
 {
-    if (*name == '\0') {
+    if (name[0] == '\0') {
         return 0;
     }
 
@@ -29,64 +26,45 @@ static int is_pid_name(const char *name)
 
 static int count_processes(void)
 {
-    DIR *dir = opendir(PROC_PATH);
+    DIR *dir = opendir("/proc");
     if (dir == NULL) {
-        perror("Failed to open /proc");
+        perror("proc_sensor: opendir /proc");
         return -1;
     }
 
-    int process_count = 0;
-    int status = 0;
+    int count = 0;
     struct dirent *entry;
 
-    while (1) {
-        errno = 0;
-        entry = readdir(dir);
-
-        if (entry == NULL) {
-            if (errno != 0) {
-                perror("Failed to read /proc");
-                status = -1;
-            }
-            break;
-        }
-
-        if (is_pid_name(entry->d_name)) {
-            process_count++;
+    while ((entry = readdir(dir)) != NULL) {
+        if (is_number(entry->d_name)) {
+            count++;
         }
     }
 
-    if (closedir(dir) == -1) {
-        perror("Failed to close /proc");
-        status = -1;
-    }
-
-    if (status != 0) {
-        return -1;
-    }
-
-    return process_count;
+    closedir(dir);
+    return count;
 }
 
-void *proc_sensor_thread(void *arg)
+int main(void)
 {
-    SystemState *state = arg;
-
-    while (monitor_is_running(state)) {
-        int process_count = count_processes();
-
-        pthread_mutex_lock(&state->lock);
-
-        if (process_count >= 0) {
-            state->total_procs = process_count;
-        }
-
-        state->processes_ready = (process_count >= 0);
-
-        pthread_mutex_unlock(&state->lock);
-
-        sleep(SENSOR_INTERVAL);
+    int fd = open(PROC_FIFO_PATH, O_WRONLY);
+    if (fd == -1) {
+        perror("proc_sensor: open fifo");
+        return 1;
     }
 
-    return NULL;
+    ProcData data;
+
+    while (1) {
+        data.total_procs = count_processes();
+
+        if (data.total_procs != -1) {
+            if (write(fd, &data, sizeof(data)) == -1) {
+                perror("proc_sensor: write");
+                close(fd);
+                return 1;
+            }
+        }
+        sleep(1);
+    }
 }

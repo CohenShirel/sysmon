@@ -1,67 +1,45 @@
-
 #define _POSIX_C_SOURCE 200809L
 
-#include <sysmon.h>
+#include <sysmon_ipc.h>
 
 #include <stdio.h>
+#include <fcntl.h>
 #include <unistd.h>
 
-#define LOADAVG_PATH "/proc/loadavg"
-
-static int read_cpu_load(double *load1,
-                         double *load5,
-                         double *load15)
+static int read_load(CpuData *data)
 {
-    FILE *input = fopen(LOADAVG_PATH, "r");
+    FILE *input = fopen("/proc/loadavg", "r");
     if (input == NULL) {
-        perror("Failed to open loadavg");
+        perror("cpu_sensor: open /proc/loadavg");
         return -1;
     }
 
-    int values_read = fscanf(input, "%lf %lf %lf",
-                             load1, load5, load15);
+    int count = fscanf(input, "%lf %lf %lf",
+                       &data->load1, &data->load5, &data->load15);
+    fclose(input);
 
-    if (fclose(input) == EOF) {
-        perror("Failed to close loadavg");
-        return -1;
-    }
-
-    if (values_read != 3) {
-        fprintf(stderr, "Failed to read CPU load averages\n");
-        return -1;
-    }
-
-    return 0;
+    return (count == 3) ? 0 : -1;
 }
 
-void *cpu_sensor_thread(void *arg)
+int main(void)
 {
-    SystemState *state = arg;
-
-    while (monitor_is_running(state)) {
-        double load1, load5, load15;
-
-        int status = read_cpu_load(&load1, &load5, &load15);
-
-        pthread_mutex_lock(&state->lock);
-
-        if (status == 0) {
-            state->load1 = load1;
-            state->load5 = load5;
-            state->load15 = load15;
-
-            if (load1 > CPU_ALERT_THRESHOLD) {
-                state->alert_pending = true;
-                pthread_cond_signal(&state->alert_cond);
-            }
-        }
-
-        state->cpu_ready = (status == 0);
-
-        pthread_mutex_unlock(&state->lock);
-
-        sleep(SENSOR_INTERVAL);
+    /* open() blocks here until sysmond opens the FIFO for reading */
+    int fd = open(CPU_FIFO_PATH, O_WRONLY);
+    if (fd == -1) {
+        perror("cpu_sensor: open fifo");
+        return 1;
     }
 
-    return NULL;
+    CpuData data;
+
+    while (1) {
+        if (read_load(&data) == 0) {
+            if (write(fd, &data, sizeof(data)) == -1) {
+                perror("cpu_sensor: write");
+                close(fd);
+                return 1;
+            }
+        }
+        sleep(1);
+    }
 }

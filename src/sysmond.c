@@ -125,19 +125,22 @@ static void cleanup(void)
     unlink(PROC_FIFO_PATH);
 }
 
-int main(void)
+static void setup_signals(void)
 {
     /* no SA_RESTART, so a blocking read() or open() returns on Ctrl+C */
     struct sigaction sa = {0};
     sa.sa_handler = handle_stop;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+}
 
-    /* mem_sensor: anonymous pipe, the child gets the write end in argv[1] */
+/* mem_sensor: anonymous pipe, the child gets the write end in argv[1] */
+static int start_mem_sensor(void)
+{
     int pipefd[2];
     if (pipe(pipefd) == -1) {
         perror("pipe");
-        return 1;
+        return -1;
     }
 
     char fd_text[16];
@@ -146,50 +149,54 @@ int main(void)
     mem_pid = start_sensor("./bin/mem_sensor", fd_text, pipefd[0]);
     close(pipefd[1]);       /* only the child writes */
     mem_fd = pipefd[0];
-    if (mem_pid == -1) {
-        cleanup();
-        return 1;
-    }
 
-    /* cpu_sensor and proc_sensor: named pipes */
+    return (mem_pid == -1) ? -1 : 0;
+}
+
+/* cpu_sensor and proc_sensor: named pipes */
+static int start_fifo_sensors(void)
+{
     if (mkfifo(CPU_FIFO_PATH, 0666) == -1 && errno != EEXIST) {
         perror("mkfifo cpu");
-        cleanup();
-        return 1;
+        return -1;
     }
     if (mkfifo(PROC_FIFO_PATH, 0666) == -1 && errno != EEXIST) {
         perror("mkfifo proc");
-        cleanup();
-        return 1;
+        return -1;
     }
 
     /* these children must not inherit the read end of the mem pipe */
     cpu_pid = start_sensor("./bin/cpu_sensor", NULL, mem_fd);
     proc_pid = start_sensor("./bin/proc_sensor", NULL, mem_fd);
-    if (cpu_pid == -1 || proc_pid == -1) {
-        cleanup();
-        return 1;
-    }
 
-    /* open() on a FIFO blocks until the sensor opens the other side */
+    return (cpu_pid == -1 || proc_pid == -1) ? -1 : 0;
+}
+
+/* open() on a FIFO blocks until the sensor opens the other side */
+static int open_fifos(void)
+{
     cpu_fd = open(CPU_FIFO_PATH, O_RDONLY);
     if (cpu_fd == -1) {
         if (!stop) perror("open cpu fifo");
-        cleanup();
-        return 1;
+        return -1;
     }
+
     proc_fd = open(PROC_FIFO_PATH, O_RDONLY);
     if (proc_fd == -1) {
         if (!stop) perror("open proc fifo");
-        cleanup();
-        return 1;
+        return -1;
     }
 
+    return 0;
+}
+
+/* every sensor writes once a second, so each read() waits about 1 second */
+static void run_dashboard(void)
+{
     MemData mem = {0};
     CpuData cpu = {0};
     ProcData procs = {0};
 
-    /* every sensor writes once a second, so each read() waits about 1 second */
     while (!stop) {
         read_sensor(&mem_fd, &mem, sizeof(mem), "mem_sensor");
         read_sensor(&cpu_fd, &cpu, sizeof(cpu), "cpu_sensor");
@@ -197,13 +204,27 @@ int main(void)
 
         if (mem_fd == -1 && cpu_fd == -1 && proc_fd == -1) {
             fprintf(stderr, "all sensors stopped\n");
-            break;
+            return;
         }
 
         if (!stop) {
             print_report(&mem, &cpu, &procs);
         }
     }
+}
+
+int main(void)
+{
+    setup_signals();
+
+    if (start_mem_sensor() == -1 ||
+        start_fifo_sensors() == -1 ||
+        open_fifos() == -1) {
+        cleanup();
+        return 1;
+    }
+
+    run_dashboard();
 
     cleanup();
     printf("\nsysmond stopped\n");

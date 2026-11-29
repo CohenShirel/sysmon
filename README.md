@@ -1,91 +1,47 @@
+# sysmon - Phase 3
 
-# sysmon
-
-A lightweight Linux system monitoring tool written in C, using a multi-process architecture and file-based communication.
-
-The system collects memory metrics, CPU load averages, and process statistics from Linux `/proc` and displays them in a periodic terminal report.
-
-## Components
-
-| Component | Description |
-|-----------|-------------|
-| `mem_sensor` | Reads total, free, and available memory, along with swap statistics, from `/proc/meminfo`. |
-| `cpu_sensor` | Collects system load averages over 1, 5, and 15 minutes from `/proc/loadavg`. |
-| `proc_sensor` | Counts active processes by scanning numeric PID entries under `/proc`. |
-| `sysmond` | Reads the sensor data files and prints a consolidated system status report. |
-
-Each sensor runs independently and updates its output file every 5 seconds.
-
-## Project Structure
+Back to four separate programs, but now `sysmond` is the parent (supervisor).
+It starts the three sensors with `fork()` + `execve()` and gets their data
+through a pipe and two FIFOs. The data is sent as binary structs
+(`MemData`, `CpuData`, `ProcData` in `inc/sysmon_ipc.h`), not as text.
 
 ```text
-sysmon/
-├── src/
-│   ├── mem_sensor.c
-│   ├── cpu_sensor.c
-│   ├── proc_sensor.c
-│   └── sysmond.c
-├── Makefile
-├── .gitignore
-└── README.md
+             sysmond (parent)
+   reads pipefd[0]   reads cpu.fifo   reads proc.fifo
+        ^                 ^                 ^
+   anonymous pipe    /tmp/sysmon_cpu.fifo  /tmp/sysmon_proc.fifo
+        |                 |                 |
+   mem_sensor        cpu_sensor        proc_sensor
 ```
 
-The `bin/` directory is generated during compilation and excluded from Git.
+## How it works
 
-## Build
+- `sysmond` creates a pipe **before** `fork()`. `mem_sensor` gets the write end
+  as a number in `argv[1]` (without an argument it writes to stdout).
+  The parent closes the write end, the child closes the read end.
+- `sysmond` creates the two FIFOs with `mkfifo()`, starts `cpu_sensor` and
+  `proc_sensor`, and opens the FIFOs with `O_RDONLY`.
+  Each sensor opens its FIFO with `O_WRONLY`.
+- Every sensor sends one struct every second. `sysmond` reads the three structs
+  and prints the dashboard.
+- If a sensor dies, `read()` returns 0 (EOF) and the dashboard shows
+  "sensor stopped".
+- On Ctrl+C / `SIGTERM`: `sysmond` sends `SIGTERM` to the children, waits for
+  them with `waitpid()`, closes the fds and deletes the FIFOs with `unlink()`.
 
-Requirements: Linux, GCC, and GNU Make.
+## Build and run
 
 ```bash
-make
+make clean && make
+./bin/sysmond            # run from the project root - it starts ./bin/*_sensor
 ```
 
-To remove compiled executables:
+## Checks (second terminal)
 
 ```bash
-make clean
+ps -ef | grep bin/                 # sysmond + 3 children
+ls -l /tmp/sysmon_*.fifo           # type 'p' = FIFO
+ls -l /proc/$(pgrep -x sysmond)/fd # pipe:[...] and the two FIFOs
 ```
 
-## Usage
-
-Create the data directory:
-
-```bash
-mkdir -p /tmp/sysmon
-```
-
-Start the sensors in the background:
-
-```bash
-./bin/mem_sensor &
-./bin/cpu_sensor &
-./bin/proc_sensor &
-```
-
-Run the central monitor:
-
-```bash
-./bin/sysmond
-```
-
-The monitor reads the following files and prints a report approximately every 5 seconds:
-
-- `/tmp/sysmon/mem.dat`
-- `/tmp/sysmon/cpu.dat`
-- `/tmp/sysmon/proc.dat`
-
-To inspect the collected data:
-
-```bash
-cat /tmp/sysmon/*.dat
-```
-
-## Implementation
-
-- Independent Linux processes with file-based data exchange.
-- System metrics collected through the `/proc` filesystem.
-- Temporary files and atomic `rename()` operations for publishing complete snapshots.
-- File I/O error handling and resource cleanup.
-- Signal handling for graceful termination with `SIGINT`.
-- Modular build configuration using GNU Make.
-
+After Ctrl+C the same commands should show no sensors and no FIFO files.

@@ -5,8 +5,19 @@
 #include <stdio.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <mqueue.h>
+#include <signal.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t stop = 0;
+
+static void handle_term(int sig)
+{
+    (void)sig;
+    stop = 1;
+}
 
 /* every process has a directory in /proc named by its PID */
 static int is_number(const char *name)
@@ -47,24 +58,32 @@ static int count_processes(void)
 
 int main(void)
 {
-    int fd = open(PROC_FIFO_PATH, O_WRONLY);
-    if (fd == -1) {
-        perror("proc_sensor: open fifo");
+    /* no SA_RESTART - SIGTERM also breaks a blocked mq_send() or sleep() */
+    struct sigaction sa = {0};
+    sa.sa_handler = handle_term;
+    sigaction(SIGTERM, &sa, NULL);
+
+    mqd_t mq = mq_open(PROC_QUEUE_NAME, O_WRONLY);
+    if (mq == (mqd_t)-1) {
+        perror("proc_sensor: mq_open");
         return 1;
     }
 
     ProcData data;
 
-    while (1) {
+    while (!stop) {
         data.total_procs = count_processes();
 
         if (data.total_procs != -1) {
-            if (write(fd, &data, sizeof(data)) == -1) {
-                perror("proc_sensor: write");
-                close(fd);
-                return 1;
+            if (mq_send(mq, (const char *)&data, sizeof(data), 1) == -1 &&
+                errno != EINTR) {
+                perror("proc_sensor: mq_send");
+                break;
             }
         }
-        sleep(PROC_INTERVAL);
+        sleep(1);
     }
+
+    mq_close(mq);
+    return 0;
 }

@@ -1,12 +1,13 @@
 CC = gcc
-CFLAGS = -std=c11 -Wall -Wextra -Werror -g -Iinc
+CFLAGS = -Wall -Wextra -g -Iinc
+LDFLAGS = -lrt
 
 BINS = bin/sysmond bin/mem_sensor bin/cpu_sensor bin/proc_sensor
 
 all: $(BINS)
 
 bin/%: src/%.c inc/sysmon_ipc.h | bin
-	$(CC) $(CFLAGS) $< -o $@
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 bin:
 	mkdir -p bin

@@ -1,52 +1,50 @@
-# sysmon - Phase 3
+# sysmon - Phase 4 (POSIX message queues)
 
-Back to four separate programs, but now `sysmond` is the parent (supervisor).
-It starts the three sensors with `fork()` + `execve()` and gets their data
-through a pipe and two FIFOs. The data is sent as binary structs
-(`MemData`, `CpuData`, `ProcData` in `inc/sysmon_ipc.h`), not as text.
+Same supervisor design as phase 3: `sysmond` starts the three sensors with
+`fork()` + `execve()`. The pipe and the FIFOs are replaced by three POSIX
+message queues. Every message is one whole struct, and every message has a
+priority.
 
 ```text
-             sysmond (parent)
-   reads pipefd[0]   reads cpu.fifo   reads proc.fifo
+                 sysmond (parent)
+   mq_receive(mem)   mq_receive(cpu)   mq_receive(proc)
         ^                 ^                 ^
-   anonymous pipe    /tmp/sysmon_cpu.fifo  /tmp/sysmon_proc.fifo
+  /sysmon_mem_mq    /sysmon_cpu_mq    /sysmon_proc_mq
         |                 |                 |
    mem_sensor        cpu_sensor        proc_sensor
 ```
 
 ## How it works
 
-- `sysmond` creates a pipe **before** `fork()`. `mem_sensor` gets the write end
-  as a number in `argv[1]` (without an argument it writes to stdout).
-  The parent closes the write end, the child closes the read end.
-- `sysmond` creates the two FIFOs with `mkfifo()`, starts `cpu_sensor` and
-  `proc_sensor`, and opens the FIFOs with `O_RDONLY`.
-  Each sensor opens its FIFO with `O_WRONLY`.
-- Every sensor has its own update interval (`inc/sysmon_ipc.h`):
-  memory every 1 s, CPU every 2 s, processes every 5 s.
-- After the FIFOs are opened, `sysmond` makes all three read fds
-  `O_NONBLOCK`. Once a second it reads whatever new data arrived (`EAGAIN`
-  means nothing new), keeps the last value of each sensor and prints the
-  dashboard with the age of every value ("updated 3 s ago"). This way a slow
-  sensor never holds the dashboard, and no threads are needed.
-- If a sensor dies, `read()` returns 0 (EOF) and the dashboard shows
-  "sensor stopped".
+- `sysmond` removes old queues (`mq_unlink`) and creates the three queues with
+  `mq_open(O_CREAT | O_RDONLY, 0666, &attr)`, where
+  `mq_maxmsg = MAX_MESSAGES` (10) and `mq_msgsize = sizeof(the struct)`.
+  This is done **before** the sensors start, so the queues already exist.
+- The children close the queue descriptors they got from `sysmond` before
+  `execve()`. Each sensor opens its own queue with `O_WRONLY`.
+- Every sensor sends one struct every second with `mq_send()`.
+  `mem_sensor` and `proc_sensor` use priority 1. `cpu_sensor` uses priority 10
+  when `load1 > 1.50`, so high-load messages are received first.
+- `sysmond` reads the queues with `O_NONBLOCK`, so an empty queue doesn't stop
+  the dashboard. It shows the data, the child PIDs and the message priorities.
+- The sensors close their queue (`mq_close`) when they get `SIGTERM`.
 - On Ctrl+C / `SIGTERM`: `sysmond` sends `SIGTERM` to the children, waits for
-  them with `waitpid()`, closes the fds and deletes the FIFOs with `unlink()`.
+  them with `waitpid()`, closes the queues and removes them with `mq_unlink()`.
 
 ## Build and run
 
 ```bash
-make clean && make
-./bin/sysmond            # run from the project root - it starts ./bin/*_sensor
+make clean && make       # links with -lrt
+./bin/sysmond            # run from the project root
 ```
 
 ## Checks (second terminal)
 
 ```bash
-ps -ef | grep bin/                 # sysmond + 3 children
-ls -l /tmp/sysmon_*.fifo           # type 'p' = FIFO
-ls -l /proc/$(pgrep -x sysmond)/fd # pipe:[...] and the two FIFOs
+ps -ef | grep bin/          # sysmond + 3 children
+ls -l /dev/mqueue           # sysmon_mem_mq, sysmon_cpu_mq, sysmon_proc_mq
+cat /dev/mqueue/sysmon_*    # QSIZE = bytes waiting in each queue
 ```
 
-After Ctrl+C the same commands should show no sensors and no FIFO files.
+After Ctrl+C, `ps -ef | grep bin/` shows no sensors and `/dev/mqueue` has no
+sysmon queues.

@@ -3,9 +3,20 @@
 #include <sysmon_ipc.h>
 
 #include <stdio.h>
-#include <stdlib.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mqueue.h>
+#include <signal.h>
 #include <string.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t stop = 0;
+
+static void handle_term(int sig)
+{
+    (void)sig;
+    stop = 1;
+}
 
 static int read_memory(MemData *data)
 {
@@ -47,23 +58,32 @@ static int read_memory(MemData *data)
     return (found == 5) ? 0 : -1;
 }
 
-int main(int argc, char *argv[])
+int main(void)
 {
-    /* sysmond passes the write end of the pipe as a number in argv[1] */
-    int fd = STDOUT_FILENO;
-    if (argc > 1) {
-        fd = atoi(argv[1]);
+    /* no SA_RESTART - SIGTERM also breaks a blocked mq_send() or sleep() */
+    struct sigaction sa = {0};
+    sa.sa_handler = handle_term;
+    sigaction(SIGTERM, &sa, NULL);
+
+    mqd_t mq = mq_open(MEM_QUEUE_NAME, O_WRONLY);
+    if (mq == (mqd_t)-1) {
+        perror("mem_sensor: mq_open");
+        return 1;
     }
 
     MemData data;
 
-    while (1) {
+    while (!stop) {
         if (read_memory(&data) == 0) {
-            if (write(fd, &data, sizeof(data)) == -1) {
-                perror("mem_sensor: write");
-                return 1;
+            if (mq_send(mq, (const char *)&data, sizeof(data), 1) == -1 &&
+                errno != EINTR) {
+                perror("mem_sensor: mq_send");
+                break;
             }
         }
-        sleep(MEM_INTERVAL);
+        sleep(1);
     }
+
+    mq_close(mq);
+    return 0;
 }

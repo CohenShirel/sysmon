@@ -1,13 +1,11 @@
 #ifndef SYSMON_IPC_H
 #define SYSMON_IPC_H
 
-#define CPU_FIFO_PATH  "/tmp/sysmon_cpu.fifo"
-#define PROC_FIFO_PATH "/tmp/sysmon_proc.fifo"
+#define MEM_QUEUE_NAME  "/sysmon_mem_mq"
+#define CPU_QUEUE_NAME  "/sysmon_cpu_mq"
+#define PROC_QUEUE_NAME "/sysmon_proc_mq"
 
-/* every sensor has its own update interval (seconds) */
-#define MEM_INTERVAL  1
-#define CPU_INTERVAL  2
-#define PROC_INTERVAL 5
+#define MAX_MESSAGES 10
 
 typedef struct {
     long mem_total;

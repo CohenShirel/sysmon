@@ -5,10 +5,10 @@
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mqueue.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 
@@ -16,14 +16,9 @@ static pid_t mem_pid = 0;
 static pid_t cpu_pid = 0;
 static pid_t proc_pid = 0;
 
-static int mem_fd = -1;
-static int cpu_fd = -1;
-static int proc_fd = -1;
-
-/* when each sensor sent data last time (0 = nothing yet) */
-static time_t mem_time = 0;
-static time_t cpu_time = 0;
-static time_t proc_time = 0;
+static mqd_t mem_q = (mqd_t)-1;
+static mqd_t cpu_q = (mqd_t)-1;
+static mqd_t proc_q = (mqd_t)-1;
 
 static volatile sig_atomic_t stop = 0;
 
@@ -33,8 +28,31 @@ static void handle_stop(int sig)
     stop = 1;
 }
 
-/* fork + execve. the child closes close_fd before exec (-1 = nothing to close) */
-static pid_t start_sensor(char *path, char *arg, int close_fd)
+/* create a new empty queue that holds MAX_MESSAGES messages of msg_size bytes */
+static mqd_t create_queue(const char *name, long msg_size)
+{
+    struct mq_attr attr = {0};
+    attr.mq_maxmsg = MAX_MESSAGES;
+    attr.mq_msgsize = msg_size;
+
+    mq_unlink(name);    /* remove a queue left from an old run */
+
+    /* O_NONBLOCK so an empty queue doesn't stop the dashboard */
+    mqd_t q = mq_open(name, O_CREAT | O_RDONLY | O_NONBLOCK, 0666, &attr);
+    if (q == (mqd_t)-1) {
+        perror(name);
+    }
+    return q;
+}
+
+static void close_queues(void)
+{
+    if (mem_q != (mqd_t)-1) mq_close(mem_q);
+    if (cpu_q != (mqd_t)-1) mq_close(cpu_q);
+    if (proc_q != (mqd_t)-1) mq_close(proc_q);
+}
+
+static pid_t start_sensor(char *path)
 {
     pid_t pid = fork();
     if (pid == -1) {
@@ -43,12 +61,14 @@ static pid_t start_sensor(char *path, char *arg, int close_fd)
     }
 
     if (pid == 0) {
-        char *args[] = { path, arg, NULL };
+        char *args[] = { path, NULL };
         char *env[] = { NULL };
 
-        if (close_fd != -1) {
-            close(close_fd);
-        }
+        /* the sensor opens its own queue for writing - it doesn't need ours */
+        close_queues();
+
+        /* Ctrl+C goes only to sysmond, it stops the sensors with SIGTERM */
+        signal(SIGINT, SIG_IGN);
 
         execve(path, args, env);
         perror("execve");
@@ -58,81 +78,70 @@ static pid_t start_sensor(char *path, char *arg, int close_fd)
     return pid;
 }
 
-static void set_nonblocking(int fd)
+/* take all waiting messages and keep the last one (and its priority) */
+static void receive_latest(mqd_t q, void *data, size_t size,
+                           unsigned *prio, time_t *last_update)
 {
-    int flags = fcntl(fd, F_GETFL);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
+    unsigned p;
 
-/* read everything that arrived and keep only the newest struct */
-static void read_sensor(int *fd, void *data, size_t size, const char *name,
-                        time_t *last_update)
-{
-    if (*fd == -1) {
-        return;
-    }
-
-    ssize_t n;
-    while ((n = read(*fd, data, size)) == (ssize_t)size) {
+    /* the buffer is exactly mq_msgsize, as mq_receive requires */
+    while (mq_receive(q, (char *)data, size, &p) == (ssize_t)size) {
+        *prio = p;
         *last_update = time(NULL);
     }
 
-    /* 0 = EOF, the sensor is gone. EAGAIN = no new data yet */
-    if (n == 0) {
-        if (!stop) {
-            fprintf(stderr, "%s closed its pipe\n", name);
-        }
-        close(*fd);
-        *fd = -1;
-    } else if (n == -1 && errno != EAGAIN && errno != EINTR) {
-        perror(name);
+    if (errno != EAGAIN && errno != EINTR) {
+        perror("mq_receive");
     }
 }
 
-/* returns 1 if there is data to print */
-static int print_status(int fd, time_t last_update, int interval)
+static void print_age(time_t last_update)
 {
-    if (fd == -1) {
-        printf("  sensor stopped\n\n");
-        return 0;
-    }
-
     if (last_update == 0) {
-        printf("  waiting for first data...\n\n");
-        return 0;
+        printf("  waiting for data...\n");
+    } else {
+        printf("  updated %ld s ago\n", (long)(time(NULL) - last_update));
     }
-
-    printf("  every %d s, updated %ld s ago\n",
-           interval, (long)(time(NULL) - last_update));
-    return 1;
 }
 
-static void print_report(MemData *mem, CpuData *cpu, ProcData *procs)
+static void run_dashboard(void)
 {
-    printf("\033[2J\033[H");
-    printf("========== SYSTEM STATUS ==========\n\n");
+    MemData mem = {0};
+    CpuData cpu = {0};
+    ProcData procs = {0};
+    unsigned mem_prio = 0, cpu_prio = 0, proc_prio = 0;
+    time_t mem_time = 0, cpu_time = 0, proc_time = 0;
 
-    printf("Memory (mem_sensor pid %d):\n", mem_pid);
-    if (print_status(mem_fd, mem_time, MEM_INTERVAL)) {
-        printf("  MemTotal:     %ld kB\n", mem->mem_total);
-        printf("  MemFree:      %ld kB\n", mem->mem_free);
-        printf("  MemAvailable: %ld kB\n", mem->mem_avail);
-        printf("  SwapTotal:    %ld kB\n", mem->swap_total);
-        printf("  SwapFree:     %ld kB\n\n", mem->swap_free);
+    while (!stop) {
+        receive_latest(mem_q, &mem, sizeof(mem), &mem_prio, &mem_time);
+        receive_latest(cpu_q, &cpu, sizeof(cpu), &cpu_prio, &cpu_time);
+        receive_latest(proc_q, &procs, sizeof(procs), &proc_prio, &proc_time);
+
+        printf("\033[2J\033[H");
+        printf("========== SYSTEM STATUS (message queues) ==========\n\n");
+
+        printf("Memory (mem_sensor pid %d, priority %u):\n", mem_pid, mem_prio);
+        print_age(mem_time);
+        printf("  MemTotal:     %ld kB\n", mem.mem_total);
+        printf("  MemFree:      %ld kB\n", mem.mem_free);
+        printf("  MemAvailable: %ld kB\n", mem.mem_avail);
+        printf("  SwapTotal:    %ld kB\n", mem.swap_total);
+        printf("  SwapFree:     %ld kB\n\n", mem.swap_free);
+
+        printf("CPU Load (cpu_sensor pid %d, priority %u%s):\n",
+               cpu_pid, cpu_prio, (cpu_prio == 10) ? " - HIGH LOAD" : "");
+        print_age(cpu_time);
+        printf("  %.2f  %.2f  %.2f\n\n", cpu.load1, cpu.load5, cpu.load15);
+
+        printf("Processes (proc_sensor pid %d, priority %u):\n", proc_pid, proc_prio);
+        print_age(proc_time);
+        printf("  %d\n", procs.total_procs);
+
+        printf("====================================================\n");
+        fflush(stdout);
+
+        sleep(1);
     }
-
-    printf("CPU Load (cpu_sensor pid %d):\n", cpu_pid);
-    if (print_status(cpu_fd, cpu_time, CPU_INTERVAL)) {
-        printf("  %.2f  %.2f  %.2f\n\n", cpu->load1, cpu->load5, cpu->load15);
-    }
-
-    printf("Processes (proc_sensor pid %d):\n", proc_pid);
-    if (print_status(proc_fd, proc_time, PROC_INTERVAL)) {
-        printf("  %d\n", procs->total_procs);
-    }
-
-    printf("===================================\n");
-    fflush(stdout);
 }
 
 static void cleanup(void)
@@ -146,113 +155,33 @@ static void cleanup(void)
     if (cpu_pid > 0) waitpid(cpu_pid, NULL, 0);
     if (proc_pid > 0) waitpid(proc_pid, NULL, 0);
 
-    if (mem_fd != -1) close(mem_fd);
-    if (cpu_fd != -1) close(cpu_fd);
-    if (proc_fd != -1) close(proc_fd);
+    close_queues();
 
-    unlink(CPU_FIFO_PATH);
-    unlink(PROC_FIFO_PATH);
-}
-
-static void setup_signals(void)
-{
-    /* no SA_RESTART, so a blocking read() or open() returns on Ctrl+C */
-    struct sigaction sa = {0};
-    sa.sa_handler = handle_stop;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-}
-
-/* mem_sensor: anonymous pipe, the child gets the write end in argv[1] */
-static int start_mem_sensor(void)
-{
-    int pipefd[2];
-    if (pipe(pipefd) == -1) {
-        perror("pipe");
-        return -1;
-    }
-
-    char fd_text[16];
-    snprintf(fd_text, sizeof(fd_text), "%d", pipefd[1]);
-
-    mem_pid = start_sensor("./bin/mem_sensor", fd_text, pipefd[0]);
-    close(pipefd[1]);       /* only the child writes */
-    mem_fd = pipefd[0];
-
-    return (mem_pid == -1) ? -1 : 0;
-}
-
-/* cpu_sensor and proc_sensor: named pipes */
-static int start_fifo_sensors(void)
-{
-    if (mkfifo(CPU_FIFO_PATH, 0666) == -1 && errno != EEXIST) {
-        perror("mkfifo cpu");
-        return -1;
-    }
-    if (mkfifo(PROC_FIFO_PATH, 0666) == -1 && errno != EEXIST) {
-        perror("mkfifo proc");
-        return -1;
-    }
-
-    /* these children must not inherit the read end of the mem pipe */
-    cpu_pid = start_sensor("./bin/cpu_sensor", NULL, mem_fd);
-    proc_pid = start_sensor("./bin/proc_sensor", NULL, mem_fd);
-
-    return (cpu_pid == -1 || proc_pid == -1) ? -1 : 0;
-}
-
-/* open() on a FIFO blocks until the sensor opens the other side */
-static int open_fifos(void)
-{
-    cpu_fd = open(CPU_FIFO_PATH, O_RDONLY);
-    if (cpu_fd == -1) {
-        if (!stop) perror("open cpu fifo");
-        return -1;
-    }
-
-    proc_fd = open(PROC_FIFO_PATH, O_RDONLY);
-    if (proc_fd == -1) {
-        if (!stop) perror("open proc fifo");
-        return -1;
-    }
-
-    return 0;
-}
-
-/* sensors send every 1, 2 and 5 s - non-blocking reads so the slow one
-   doesn't hold the whole dashboard */
-static void run_dashboard(void)
-{
-    MemData mem = {0};
-    CpuData cpu = {0};
-    ProcData procs = {0};
-
-    set_nonblocking(mem_fd);
-    set_nonblocking(cpu_fd);
-    set_nonblocking(proc_fd);
-
-    while (!stop) {
-        read_sensor(&mem_fd, &mem, sizeof(mem), "mem_sensor", &mem_time);
-        read_sensor(&cpu_fd, &cpu, sizeof(cpu), "cpu_sensor", &cpu_time);
-        read_sensor(&proc_fd, &procs, sizeof(procs), "proc_sensor", &proc_time);
-
-        if (mem_fd == -1 && cpu_fd == -1 && proc_fd == -1) {
-            fprintf(stderr, "all sensors stopped\n");
-            return;
-        }
-
-        print_report(&mem, &cpu, &procs);
-        sleep(1);
-    }
+    mq_unlink(MEM_QUEUE_NAME);
+    mq_unlink(CPU_QUEUE_NAME);
+    mq_unlink(PROC_QUEUE_NAME);
 }
 
 int main(void)
 {
-    setup_signals();
+    struct sigaction sa = {0};
+    sa.sa_handler = handle_stop;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
-    if (start_mem_sensor() == -1 ||
-        start_fifo_sensors() == -1 ||
-        open_fifos() == -1) {
+    /* the queues must exist before the sensors try to open them */
+    mem_q = create_queue(MEM_QUEUE_NAME, sizeof(MemData));
+    cpu_q = create_queue(CPU_QUEUE_NAME, sizeof(CpuData));
+    proc_q = create_queue(PROC_QUEUE_NAME, sizeof(ProcData));
+    if (mem_q == (mqd_t)-1 || cpu_q == (mqd_t)-1 || proc_q == (mqd_t)-1) {
+        cleanup();
+        return 1;
+    }
+
+    mem_pid = start_sensor("./bin/mem_sensor");
+    cpu_pid = start_sensor("./bin/cpu_sensor");
+    proc_pid = start_sensor("./bin/proc_sensor");
+    if (mem_pid == -1 || cpu_pid == -1 || proc_pid == -1) {
         cleanup();
         return 1;
     }

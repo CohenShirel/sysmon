@@ -12,18 +12,24 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 
-static pid_t mem_pid = 0;
-static pid_t cpu_pid = 0;
-static pid_t proc_pid = 0;
+typedef struct {
+    const char *name;
+    char *path;
+    pid_t pid;
+    int fd;             /* read end: pipe for mem, FIFO for cpu/proc */
+    int restarts;
+    time_t last_update; /* 0 = no data yet */
+} Sensor;
 
-static int mem_fd = -1;
-static int cpu_fd = -1;
-static int proc_fd = -1;
+static Sensor mem_sensor = { "mem_sensor", "./bin/mem_sensor", 0, -1, 0, 0 };
+static Sensor cpu_sensor = { "cpu_sensor", "./bin/cpu_sensor", 0, -1, 0, 0 };
+static Sensor proc_sensor = { "proc_sensor", "./bin/proc_sensor", 0, -1, 0, 0 };
 
-/* when each sensor sent data last time (0 = nothing yet) */
-static time_t mem_time = 0;
-static time_t cpu_time = 0;
-static time_t proc_time = 0;
+static MemData mem_data;
+static CpuData cpu_data;
+static ProcData proc_data;
+
+static char last_event[128] = "none";
 
 static volatile sig_atomic_t stop = 0;
 
@@ -33,8 +39,15 @@ static void handle_stop(int sig)
     stop = 1;
 }
 
-/* fork + execve. the child closes close_fd before exec (-1 = nothing to close) */
-static pid_t start_sensor(char *path, char *arg, int close_fd)
+static void close_read_fds(void)
+{
+    if (mem_sensor.fd != -1) close(mem_sensor.fd);
+    if (cpu_sensor.fd != -1) close(cpu_sensor.fd);
+    if (proc_sensor.fd != -1) close(proc_sensor.fd);
+}
+
+/* fork + execve. extra_fd is one more fd the child must close (-1 = none) */
+static pid_t start_sensor(char *path, char *arg, int extra_fd)
 {
     pid_t pid = fork();
     if (pid == -1) {
@@ -46,9 +59,15 @@ static pid_t start_sensor(char *path, char *arg, int close_fd)
         char *args[] = { path, arg, NULL };
         char *env[] = { NULL };
 
-        if (close_fd != -1) {
-            close(close_fd);
+        /* the sensor needs only its own write end - don't leak our fds */
+        close_read_fds();
+        if (extra_fd != -1) {
+            close(extra_fd);
         }
+
+        /* Ctrl+C goes only to sysmond, it stops the sensors with SIGTERM.
+           SIG_IGN stays after execve */
+        signal(SIGINT, SIG_IGN);
 
         execve(path, args, env);
         perror("execve");
@@ -58,112 +77,7 @@ static pid_t start_sensor(char *path, char *arg, int close_fd)
     return pid;
 }
 
-static void set_nonblocking(int fd)
-{
-    int flags = fcntl(fd, F_GETFL);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
-/* read everything that arrived and keep only the newest struct */
-static void read_sensor(int *fd, void *data, size_t size, const char *name,
-                        time_t *last_update)
-{
-    if (*fd == -1) {
-        return;
-    }
-
-    ssize_t n;
-    while ((n = read(*fd, data, size)) == (ssize_t)size) {
-        *last_update = time(NULL);
-    }
-
-    /* 0 = EOF, the sensor is gone. EAGAIN = no new data yet */
-    if (n == 0) {
-        if (!stop) {
-            fprintf(stderr, "%s closed its pipe\n", name);
-        }
-        close(*fd);
-        *fd = -1;
-    } else if (n == -1 && errno != EAGAIN && errno != EINTR) {
-        perror(name);
-    }
-}
-
-/* returns 1 if there is data to print */
-static int print_status(int fd, time_t last_update, int interval)
-{
-    if (fd == -1) {
-        printf("  sensor stopped\n\n");
-        return 0;
-    }
-
-    if (last_update == 0) {
-        printf("  waiting for first data...\n\n");
-        return 0;
-    }
-
-    printf("  every %d s, updated %ld s ago\n",
-           interval, (long)(time(NULL) - last_update));
-    return 1;
-}
-
-static void print_report(MemData *mem, CpuData *cpu, ProcData *procs)
-{
-    printf("\033[2J\033[H");
-    printf("========== SYSTEM STATUS ==========\n\n");
-
-    printf("Memory (mem_sensor pid %d):\n", mem_pid);
-    if (print_status(mem_fd, mem_time, MEM_INTERVAL)) {
-        printf("  MemTotal:     %ld kB\n", mem->mem_total);
-        printf("  MemFree:      %ld kB\n", mem->mem_free);
-        printf("  MemAvailable: %ld kB\n", mem->mem_avail);
-        printf("  SwapTotal:    %ld kB\n", mem->swap_total);
-        printf("  SwapFree:     %ld kB\n\n", mem->swap_free);
-    }
-
-    printf("CPU Load (cpu_sensor pid %d):\n", cpu_pid);
-    if (print_status(cpu_fd, cpu_time, CPU_INTERVAL)) {
-        printf("  %.2f  %.2f  %.2f\n\n", cpu->load1, cpu->load5, cpu->load15);
-    }
-
-    printf("Processes (proc_sensor pid %d):\n", proc_pid);
-    if (print_status(proc_fd, proc_time, PROC_INTERVAL)) {
-        printf("  %d\n", procs->total_procs);
-    }
-
-    printf("===================================\n");
-    fflush(stdout);
-}
-
-static void cleanup(void)
-{
-    if (mem_pid > 0) kill(mem_pid, SIGTERM);
-    if (cpu_pid > 0) kill(cpu_pid, SIGTERM);
-    if (proc_pid > 0) kill(proc_pid, SIGTERM);
-
-    /* waitpid removes the zombies */
-    if (mem_pid > 0) waitpid(mem_pid, NULL, 0);
-    if (cpu_pid > 0) waitpid(cpu_pid, NULL, 0);
-    if (proc_pid > 0) waitpid(proc_pid, NULL, 0);
-
-    if (mem_fd != -1) close(mem_fd);
-    if (cpu_fd != -1) close(cpu_fd);
-    if (proc_fd != -1) close(proc_fd);
-
-    unlink(CPU_FIFO_PATH);
-    unlink(PROC_FIFO_PATH);
-}
-
-static void setup_signals(void)
-{
-    /* no SA_RESTART, so a blocking read() or open() returns on Ctrl+C */
-    struct sigaction sa = {0};
-    sa.sa_handler = handle_stop;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-}
-
-/* mem_sensor: anonymous pipe, the child gets the write end in argv[1] */
+/* a new pipe every time - the old one has no writer and can't be reused */
 static int start_mem_sensor(void)
 {
     int pipefd[2];
@@ -175,14 +89,15 @@ static int start_mem_sensor(void)
     char fd_text[16];
     snprintf(fd_text, sizeof(fd_text), "%d", pipefd[1]);
 
-    mem_pid = start_sensor("./bin/mem_sensor", fd_text, pipefd[0]);
+    mem_sensor.pid = start_sensor(mem_sensor.path, fd_text, pipefd[0]);
     close(pipefd[1]);       /* only the child writes */
-    mem_fd = pipefd[0];
+    mem_sensor.fd = pipefd[0];
 
-    return (mem_pid == -1) ? -1 : 0;
+    return (mem_sensor.pid == -1) ? -1 : 0;
 }
 
-/* cpu_sensor and proc_sensor: named pipes */
+/* sysmond opens the FIFOs first, so the sensor's open(O_WRONLY) never
+   blocks and our read fd stays the same across restarts */
 static int start_fifo_sensors(void)
 {
     if (mkfifo(CPU_FIFO_PATH, 0666) == -1 && errno != EEXIST) {
@@ -194,65 +109,156 @@ static int start_fifo_sensors(void)
         return -1;
     }
 
-    /* these children must not inherit the read end of the mem pipe */
-    cpu_pid = start_sensor("./bin/cpu_sensor", NULL, mem_fd);
-    proc_pid = start_sensor("./bin/proc_sensor", NULL, mem_fd);
+    cpu_sensor.fd = open(CPU_FIFO_PATH, O_RDONLY | O_NONBLOCK);
+    proc_sensor.fd = open(PROC_FIFO_PATH, O_RDONLY | O_NONBLOCK);
+    if (cpu_sensor.fd == -1 || proc_sensor.fd == -1) {
+        perror("open fifo");
+        return -1;
+    }
 
-    return (cpu_pid == -1 || proc_pid == -1) ? -1 : 0;
+    cpu_sensor.pid = start_sensor(cpu_sensor.path, NULL, -1);
+    proc_sensor.pid = start_sensor(proc_sensor.path, NULL, -1);
+
+    return (cpu_sensor.pid == -1 || proc_sensor.pid == -1) ? -1 : 0;
 }
 
-/* open() on a FIFO blocks until the sensor opens the other side */
-static int open_fifos(void)
+/* read() gave 0 = no writer. A new sensor that didn't open the FIFO yet
+   also looks like that, so we restart only if waitpid says it ended */
+static void check_sensor(Sensor *s)
 {
-    cpu_fd = open(CPU_FIFO_PATH, O_RDONLY);
-    if (cpu_fd == -1) {
-        if (!stop) perror("open cpu fifo");
-        return -1;
+    int status;
+    char how[32];
+
+    if (waitpid(s->pid, &status, WNOHANG) != s->pid) {
+        return;     /* still running */
     }
 
-    proc_fd = open(PROC_FIFO_PATH, O_RDONLY);
-    if (proc_fd == -1) {
-        if (!stop) perror("open proc fifo");
-        return -1;
+    if (WIFSIGNALED(status)) {
+        snprintf(how, sizeof(how), "killed by signal %d", WTERMSIG(status));
+    } else {
+        snprintf(how, sizeof(how), "exited with code %d", WEXITSTATUS(status));
     }
 
-    return 0;
+    pid_t old_pid = s->pid;
+    s->restarts++;
+
+    if (s == &mem_sensor) {
+        close(mem_sensor.fd);
+        mem_sensor.fd = -1;
+        start_mem_sensor();
+    } else {
+        s->pid = start_sensor(s->path, NULL, -1);
+    }
+
+    snprintf(last_event, sizeof(last_event), "%s (pid %d) %s -> restarted as pid %d",
+             s->name, old_pid, how, s->pid);
 }
 
-/* sensors send every 1, 2 and 5 s - non-blocking reads so the slow one
-   doesn't hold the whole dashboard */
+static void read_sensor(Sensor *s, void *data, size_t size)
+{
+    if (s->fd == -1) {
+        return;
+    }
+
+    ssize_t n = read(s->fd, data, size);
+
+    if (n == (ssize_t)size) {
+        s->last_update = time(NULL);
+    } else if (n == 0 && !stop) {
+        check_sensor(s);
+    } else if (n == -1 && errno != EAGAIN && errno != EINTR) {
+        perror(s->name);
+    }
+}
+
+/* returns 1 if there is data to print */
+static int print_status(Sensor *s, int interval)
+{
+    printf("  pid %d | every %d s | Restart Count: %d\n", s->pid, interval, s->restarts);
+
+    if (s->last_update == 0) {
+        printf("  waiting for data...\n\n");
+        return 0;
+    }
+
+    printf("  updated %ld s ago\n", (long)(time(NULL) - s->last_update));
+    return 1;
+}
+
+static void print_report(void)
+{
+    printf("\033[2J\033[H");
+    printf("========== SYSTEM STATUS (watchdog) ==========\n\n");
+
+    printf("Memory:\n");
+    if (print_status(&mem_sensor, MEM_INTERVAL)) {
+        printf("  MemTotal:     %ld kB\n", mem_data.mem_total);
+        printf("  MemFree:      %ld kB\n", mem_data.mem_free);
+        printf("  MemAvailable: %ld kB\n", mem_data.mem_avail);
+        printf("  SwapTotal:    %ld kB\n", mem_data.swap_total);
+        printf("  SwapFree:     %ld kB\n\n", mem_data.swap_free);
+    }
+
+    printf("CPU Load:\n");
+    if (print_status(&cpu_sensor, CPU_INTERVAL)) {
+        printf("  %.2f  %.2f  %.2f\n\n", cpu_data.load1, cpu_data.load5, cpu_data.load15);
+    }
+
+    printf("Processes:\n");
+    if (print_status(&proc_sensor, PROC_INTERVAL)) {
+        printf("  %d\n\n", proc_data.total_procs);
+    }
+
+    printf("Last recovery: %s\n", last_event);
+    printf("==============================================\n");
+    fflush(stdout);
+}
+
+static void cleanup(void)
+{
+    if (mem_sensor.pid > 0) kill(mem_sensor.pid, SIGTERM);
+    if (cpu_sensor.pid > 0) kill(cpu_sensor.pid, SIGTERM);
+    if (proc_sensor.pid > 0) kill(proc_sensor.pid, SIGTERM);
+
+    /* waitpid removes the zombies */
+    if (mem_sensor.pid > 0) waitpid(mem_sensor.pid, NULL, 0);
+    if (cpu_sensor.pid > 0) waitpid(cpu_sensor.pid, NULL, 0);
+    if (proc_sensor.pid > 0) waitpid(proc_sensor.pid, NULL, 0);
+
+    close_read_fds();
+
+    unlink(CPU_FIFO_PATH);
+    unlink(PROC_FIFO_PATH);
+}
+
+/* the mem pipe is blocking and mem_sensor writes every second, so that
+   read paces the loop. the FIFOs are non-blocking, so a slow or dead
+   cpu/proc sensor never holds the dashboard */
 static void run_dashboard(void)
 {
-    MemData mem = {0};
-    CpuData cpu = {0};
-    ProcData procs = {0};
-
-    set_nonblocking(mem_fd);
-    set_nonblocking(cpu_fd);
-    set_nonblocking(proc_fd);
-
     while (!stop) {
-        read_sensor(&mem_fd, &mem, sizeof(mem), "mem_sensor", &mem_time);
-        read_sensor(&cpu_fd, &cpu, sizeof(cpu), "cpu_sensor", &cpu_time);
-        read_sensor(&proc_fd, &procs, sizeof(procs), "proc_sensor", &proc_time);
+        read_sensor(&mem_sensor, &mem_data, sizeof(mem_data));
+        read_sensor(&cpu_sensor, &cpu_data, sizeof(cpu_data));
+        read_sensor(&proc_sensor, &proc_data, sizeof(proc_data));
 
-        if (mem_fd == -1 && cpu_fd == -1 && proc_fd == -1) {
-            fprintf(stderr, "all sensors stopped\n");
-            return;
+        if (stop) {
+            break;
         }
 
-        print_report(&mem, &cpu, &procs);
-        sleep(1);
+        print_report();
+
+        if (mem_sensor.fd == -1) {
+            sleep(1);   /* no pipe to wait on */
+        }
     }
 }
 
 int main(void)
 {
-    setup_signals();
+    signal(SIGINT, handle_stop);
+    signal(SIGTERM, handle_stop);
 
-    if (start_mem_sensor() == -1 ||
-        start_fifo_sensors() == -1 ||
-        open_fifos() == -1) {
+    if (start_mem_sensor() == -1 || start_fifo_sensors() == -1) {
         cleanup();
         return 1;
     }

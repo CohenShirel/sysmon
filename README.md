@@ -1,12 +1,13 @@
-# sysmon - Phase 3
+# sysmon - Phase 3B (watchdog)
 
-Back to four separate programs, but now `sysmond` is the parent (supervisor).
-It starts the three sensors with `fork()` + `execve()` and gets their data
-through a pipe and two FIFOs. The data is sent as binary structs
-(`MemData`, `CpuData`, `ProcData` in `inc/sysmon_ipc.h`), not as text.
+Same four programs as phase 3: `sysmond` starts the sensors with
+`fork()` + `execve()` and reads binary structs from a pipe (`mem_sensor`) and
+two FIFOs (`cpu_sensor`, `proc_sensor`). In this phase `sysmond` is also a
+**watchdog**: when a sensor crashes it is reaped and started again, and the
+other sensors keep running.
 
 ```text
-             sysmond (parent)
+             sysmond (parent / watchdog)
    reads pipefd[0]   reads cpu.fifo   reads proc.fifo
         ^                 ^                 ^
    anonymous pipe    /tmp/sysmon_cpu.fifo  /tmp/sysmon_proc.fifo
@@ -16,23 +17,31 @@ through a pipe and two FIFOs. The data is sent as binary structs
 
 ## How it works
 
-- `sysmond` creates a pipe **before** `fork()`. `mem_sensor` gets the write end
-  as a number in `argv[1]` (without an argument it writes to stdout).
-  The parent closes the write end, the child closes the read end.
-- `sysmond` creates the two FIFOs with `mkfifo()`, starts `cpu_sensor` and
-  `proc_sensor`, and opens the FIFOs with `O_RDONLY`.
-  Each sensor opens its FIFO with `O_WRONLY`.
-- Every sensor has its own update interval (`inc/sysmon_ipc.h`):
-  memory every 1 s, CPU every 2 s, processes every 5 s.
-- After the FIFOs are opened, `sysmond` makes all three read fds
-  `O_NONBLOCK`. Once a second it reads whatever new data arrived (`EAGAIN`
-  means nothing new), keeps the last value of each sensor and prints the
-  dashboard with the age of every value ("updated 3 s ago"). This way a slow
-  sensor never holds the dashboard, and no threads are needed.
-- If a sensor dies, `read()` returns 0 (EOF) and the dashboard shows
-  "sensor stopped".
-- On Ctrl+C / `SIGTERM`: `sysmond` sends `SIGTERM` to the children, waits for
-  them with `waitpid()`, closes the fds and deletes the FIFOs with `unlink()`.
+- For every sensor `sysmond` keeps a `Sensor` struct: name, PID, read fd,
+  restart count and the time of the last data.
+- Intervals: memory every 1 s, CPU every 2 s, processes every 5 s.
+- The mem pipe is read in blocking mode - `mem_sensor` writes every second, so
+  this read paces the loop. The FIFOs are opened with `O_RDONLY | O_NONBLOCK`,
+  so a slow or dead cpu/proc sensor never holds the dashboard.
+- **Crash detection:** `read()` returns 0 (EOF) when the writer is gone.
+  `sysmond` then calls `waitpid(pid, &status, WNOHANG)`. Only if the child
+  really ended (`WIFSIGNALED` / `WIFEXITED`) it is restarted, the restart count
+  goes up and the dashboard shows "Last recovery: ...".
+- **mem_sensor recovery:** the old pipe has no writer anymore, so `sysmond`
+  closes the old read fd, creates a new pipe and passes the new write end to
+  the new `mem_sensor`.
+- **cpu/proc recovery:** `sysmond` keeps its FIFO read fd open and only starts
+  a new sensor. Because a reader is already there, the new sensor's
+  `open(O_WRONLY)` does not block.
+- **No fd leaks:** every child closes all of `sysmond`'s read fds before
+  `execve()`, so a sensor holds only its own write end.
+- **Clean shutdown:** the sensors ignore `SIGINT`, so Ctrl+C reaches only
+  `sysmond`. It sets `stop`, sends `SIGTERM` to the children, reaps them with
+  `waitpid()`, closes the fds and `unlink()`s the FIFOs - no false recoveries.
+
+Only the system calls from phase 3 are used: `fork`, `execve`, `pipe`,
+`mkfifo`, `open`, `read`, `write`, `close`, `unlink`, `signal`, `kill`,
+`waitpid`.
 
 ## Build and run
 
@@ -44,9 +53,10 @@ make clean && make
 ## Checks (second terminal)
 
 ```bash
-ps -ef | grep bin/                 # sysmond + 3 children
-ls -l /tmp/sysmon_*.fifo           # type 'p' = FIFO
-ls -l /proc/$(pgrep -x sysmond)/fd # pipe:[...] and the two FIFOs
+ps -ef | grep bin/                      # sysmond + 3 children
+kill -9 <mem_sensor_pid>                # sysmond restarts it
+ls -l /proc/$(pgrep -x sysmond)/fd      # new pipe:[...], same FIFO fds
+ps -eo pid,ppid,stat,comm | grep -E "sysmond|sensor"   # no Z processes
 ```
 
-After Ctrl+C the same commands should show no sensors and no FIFO files.
+After Ctrl+C there are no sensors and no FIFO files left.

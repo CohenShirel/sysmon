@@ -4,6 +4,11 @@
 #define CPU_FIFO_PATH  "/tmp/sysmon_cpu.fifo"
 #define PROC_FIFO_PATH "/tmp/sysmon_proc.fifo"
 
+/* every sensor has its own update interval (seconds) */
+#define MEM_INTERVAL  1
+#define CPU_INTERVAL  2
+#define PROC_INTERVAL 5
+
 typedef struct {
     long mem_total;
     long mem_free;

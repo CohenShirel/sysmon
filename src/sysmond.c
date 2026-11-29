@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -18,6 +19,11 @@ static pid_t proc_pid = 0;
 static int mem_fd = -1;
 static int cpu_fd = -1;
 static int proc_fd = -1;
+
+/* when each sensor sent data last time (0 = nothing yet) */
+static time_t mem_time = 0;
+static time_t cpu_time = 0;
+static time_t proc_time = 0;
 
 static volatile sig_atomic_t stop = 0;
 
@@ -52,24 +58,53 @@ static pid_t start_sensor(char *path, char *arg, int close_fd)
     return pid;
 }
 
-/* read one struct from a sensor. on EOF the sensor is gone, so stop reading it */
-static void read_sensor(int *fd, void *data, size_t size, const char *name)
+static void set_nonblocking(int fd)
+{
+    int flags = fcntl(fd, F_GETFL);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+/* read everything that arrived and keep only the newest struct */
+static void read_sensor(int *fd, void *data, size_t size, const char *name,
+                        time_t *last_update)
 {
     if (*fd == -1) {
         return;
     }
 
-    ssize_t n = read(*fd, data, size);
+    ssize_t n;
+    while ((n = read(*fd, data, size)) == (ssize_t)size) {
+        *last_update = time(NULL);
+    }
 
+    /* 0 = EOF, the sensor is gone. EAGAIN = no new data yet */
     if (n == 0) {
         if (!stop) {
             fprintf(stderr, "%s closed its pipe\n", name);
         }
         close(*fd);
         *fd = -1;
-    } else if (n == -1 && errno != EINTR) {
+    } else if (n == -1 && errno != EAGAIN && errno != EINTR) {
         perror(name);
     }
+}
+
+/* returns 1 if there is data to print */
+static int print_status(int fd, time_t last_update, int interval)
+{
+    if (fd == -1) {
+        printf("  sensor stopped\n\n");
+        return 0;
+    }
+
+    if (last_update == 0) {
+        printf("  waiting for first data...\n\n");
+        return 0;
+    }
+
+    printf("  every %d s, updated %ld s ago\n",
+           interval, (long)(time(NULL) - last_update));
+    return 1;
 }
 
 static void print_report(MemData *mem, CpuData *cpu, ProcData *procs)
@@ -78,9 +113,7 @@ static void print_report(MemData *mem, CpuData *cpu, ProcData *procs)
     printf("========== SYSTEM STATUS ==========\n\n");
 
     printf("Memory (mem_sensor pid %d):\n", mem_pid);
-    if (mem_fd == -1) {
-        printf("  sensor stopped\n\n");
-    } else {
+    if (print_status(mem_fd, mem_time, MEM_INTERVAL)) {
         printf("  MemTotal:     %ld kB\n", mem->mem_total);
         printf("  MemFree:      %ld kB\n", mem->mem_free);
         printf("  MemAvailable: %ld kB\n", mem->mem_avail);
@@ -89,16 +122,12 @@ static void print_report(MemData *mem, CpuData *cpu, ProcData *procs)
     }
 
     printf("CPU Load (cpu_sensor pid %d):\n", cpu_pid);
-    if (cpu_fd == -1) {
-        printf("  sensor stopped\n\n");
-    } else {
+    if (print_status(cpu_fd, cpu_time, CPU_INTERVAL)) {
         printf("  %.2f  %.2f  %.2f\n\n", cpu->load1, cpu->load5, cpu->load15);
     }
 
     printf("Processes (proc_sensor pid %d):\n", proc_pid);
-    if (proc_fd == -1) {
-        printf("  sensor stopped\n");
-    } else {
+    if (print_status(proc_fd, proc_time, PROC_INTERVAL)) {
         printf("  %d\n", procs->total_procs);
     }
 
@@ -190,26 +219,30 @@ static int open_fifos(void)
     return 0;
 }
 
-/* every sensor writes once a second, so each read() waits about 1 second */
+/* sensors send every 1, 2 and 5 s - non-blocking reads so the slow one
+   doesn't hold the whole dashboard */
 static void run_dashboard(void)
 {
     MemData mem = {0};
     CpuData cpu = {0};
     ProcData procs = {0};
 
+    set_nonblocking(mem_fd);
+    set_nonblocking(cpu_fd);
+    set_nonblocking(proc_fd);
+
     while (!stop) {
-        read_sensor(&mem_fd, &mem, sizeof(mem), "mem_sensor");
-        read_sensor(&cpu_fd, &cpu, sizeof(cpu), "cpu_sensor");
-        read_sensor(&proc_fd, &procs, sizeof(procs), "proc_sensor");
+        read_sensor(&mem_fd, &mem, sizeof(mem), "mem_sensor", &mem_time);
+        read_sensor(&cpu_fd, &cpu, sizeof(cpu), "cpu_sensor", &cpu_time);
+        read_sensor(&proc_fd, &procs, sizeof(procs), "proc_sensor", &proc_time);
 
         if (mem_fd == -1 && cpu_fd == -1 && proc_fd == -1) {
             fprintf(stderr, "all sensors stopped\n");
             return;
         }
 
-        if (!stop) {
-            print_report(&mem, &cpu, &procs);
-        }
+        print_report(&mem, &cpu, &procs);
+        sleep(1);
     }
 }
 

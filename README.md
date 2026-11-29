@@ -22,8 +22,13 @@ through a pipe and two FIFOs. The data is sent as binary structs
 - `sysmond` creates the two FIFOs with `mkfifo()`, starts `cpu_sensor` and
   `proc_sensor`, and opens the FIFOs with `O_RDONLY`.
   Each sensor opens its FIFO with `O_WRONLY`.
-- Every sensor sends one struct every second. `sysmond` reads the three structs
-  and prints the dashboard.
+- Every sensor has its own update interval (`inc/sysmon_ipc.h`):
+  memory every 1 s, CPU every 2 s, processes every 5 s.
+- After the FIFOs are opened, `sysmond` makes all three read fds
+  `O_NONBLOCK`. Once a second it reads whatever new data arrived (`EAGAIN`
+  means nothing new), keeps the last value of each sensor and prints the
+  dashboard with the age of every value ("updated 3 s ago"). This way a slow
+  sensor never holds the dashboard, and no threads are needed.
 - If a sensor dies, `read()` returns 0 (EOF) and the dashboard shows
   "sensor stopped".
 - On Ctrl+C / `SIGTERM`: `sysmond` sends `SIGTERM` to the children, waits for
